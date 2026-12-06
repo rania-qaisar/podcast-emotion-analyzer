@@ -4,7 +4,10 @@ import pandas as pd
 import numpy as np
 import joblib
 import matplotlib.pyplot as plt
+from pathlib import Path
 from sentence_transformers import SentenceTransformer
+
+APP_DIR = Path(__file__).resolve().parent
 
 st.set_page_config(
     page_title="Podcast Emotion Analyzer",
@@ -12,137 +15,135 @@ st.set_page_config(
     layout="wide"
 )
 
-APP_DIR = "/content/Podcast_Final_Project/streamlit_app"
-
 @st.cache_resource
-def load_models():
-    encoder = SentenceTransformer(
+def load_encoder():
+    return SentenceTransformer(
         "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
     )
-    model = joblib.load(f"{APP_DIR}/emotion_model.pkl")
-    scaler = joblib.load(f"{APP_DIR}/scaler.pkl")
-    labels = joblib.load(f"{APP_DIR}/label_encoder.pkl")
-    return encoder, model, scaler, labels
+
+@st.cache_resource
+def load_artifacts(transcript_type):
+    model = joblib.load(APP_DIR / f"emotion_model_{transcript_type}.pkl")
+    scaler = joblib.load(APP_DIR / f"scaler_{transcript_type}.pkl")
+    labels = joblib.load(APP_DIR / "label_encoder.pkl")
+    return model, scaler, labels
 
 st.title("🎙️ Podcast Emotion Analyzer")
-st.write("Upload a podcast transcript CSV to analyze emotions.")
+st.write("Upload a podcast segment CSV to predict emotions and explore emotion trends.")
 
-uploaded_file = st.file_uploader(
-    "Upload CSV",
-    type=["csv"]
-)
+uploaded_file = st.file_uploader("Upload CSV file", type=["csv"])
 
 if uploaded_file is not None:
+    try:
+        df = pd.read_csv(uploaded_file)
+    except Exception as e:
+        st.error(f"Could not read CSV: {e}")
+        st.stop()
 
-    df = pd.read_csv(uploaded_file)
+    if "start_s" not in df.columns:
+        st.error("CSV must contain a 'start_s' column.")
+        st.stop()
 
-    required_columns = ["start_s", "transcript"]
-    missing = [c for c in required_columns if c not in df.columns]
-
-    if missing:
-        st.error(f"Missing required columns: {missing}")
-
-    elif df.empty or df["transcript"].isna().all():
-        st.error("CSV is empty or contains no transcripts.")
-
+    if "human_transcript" in df.columns:
+        transcript_col = "human_transcript"
+        model_type = "corrected"
+    elif "transcript" in df.columns:
+        transcript_col = "transcript"
+        model_type = "original"
     else:
-        df = df.copy()
-        df["transcript"] = df["transcript"].fillna("").astype(str)
-        df["start_s"] = pd.to_numeric(
-            df["start_s"], errors="coerce"
+        st.error("CSV must contain either 'human_transcript' or 'transcript'.")
+        st.stop()
+
+    if df.empty:
+        st.error("The uploaded CSV is empty.")
+        st.stop()
+
+    df["start_s"] = pd.to_numeric(df["start_s"], errors="coerce")
+    if df["start_s"].isna().any():
+        st.error("'start_s' must contain valid numeric timestamps.")
+        st.stop()
+
+    df[transcript_col] = df[transcript_col].fillna("").astype(str)
+    if (df[transcript_col].str.strip() == "").all():
+        st.error("No usable transcript text found.")
+        st.stop()
+
+    st.success(
+        f"Validated {len(df)} clips. Using '{transcript_col}' "
+        f"with the {model_type} model."
+    )
+
+    if st.button("Analyze podcast", type="primary"):
+        model, scaler, labels = load_artifacts(model_type)
+        encoder = load_encoder()
+
+        progress = st.progress(0, text="Generating embeddings...")
+        embeddings = encoder.encode(
+            df[transcript_col].tolist(),
+            batch_size=32,
+            convert_to_numpy=True,
+            show_progress_bar=False
         )
 
-        if df["start_s"].isna().any():
-            st.error("start_s must contain valid numeric values.")
+        progress.progress(65, text="Predicting emotions...")
+        X_scaled = scaler.transform(embeddings)
+        predictions = model.predict(X_scaled)
+        probabilities = model.predict_proba(X_scaled)
 
-        elif (df["start_s"] < 0).any():
-            st.error("start_s cannot contain negative values.")
+        result = df.copy()
+        result["predicted_emotion"] = labels.inverse_transform(predictions)
+        result["confidence"] = probabilities.max(axis=1)
 
-        elif (df["transcript"].str.strip() == "").any():
-            st.error("Some transcript rows are empty.")
+        progress.progress(100, text="Analysis complete!")
+        st.session_state["analysis_result"] = result
+        st.session_state["transcript_col"] = transcript_col
 
-        else:
-            st.success(f"CSV validated: {len(df)} clips")
+if "analysis_result" in st.session_state:
+    result = st.session_state["analysis_result"]
+    transcript_col = st.session_state["transcript_col"]
 
-            encoder, model, scaler, labels = load_models()
+    st.subheader("Clip-level Predictions")
+    st.dataframe(
+        result[["start_s", transcript_col, "predicted_emotion", "confidence"]],
+        use_container_width=True
+    )
 
-            progress = st.progress(0)
-            status = st.empty()
+    st.download_button(
+        "Download predictions CSV",
+        data=result.to_csv(index=False).encode("utf-8"),
+        file_name="podcast_emotion_predictions.csv",
+        mime="text/csv"
+    )
 
-            texts = df["transcript"].tolist()
-            embeddings = []
+    st.subheader("Emotion Distribution")
+    st.bar_chart(result["predicted_emotion"].value_counts())
 
-            batch_size = 32
+    st.subheader("Emotion Trends (5-minute intervals)")
+    trend_data = result.copy()
+    trend_data["time_bin"] = ((trend_data["start_s"] // 300) * 5).astype(int)
 
-            for start in range(0, len(texts), batch_size):
-                batch = texts[start:start + batch_size]
+    trend = pd.crosstab(
+        trend_data["time_bin"],
+        trend_data["predicted_emotion"],
+        normalize="index"
+    ) * 100
 
-                batch_embeddings = encoder.encode(
-                    batch,
-                    convert_to_numpy=True,
-                    show_progress_bar=False
-                )
+    st.line_chart(trend)
 
-                embeddings.extend(batch_embeddings)
+    st.subheader("Per-Clip Emotion Timeline")
+    timeline = result.sort_values("start_s").copy()
+    timeline["time_minutes"] = timeline["start_s"] / 60
 
-                progress.progress(
-                    min((start + len(batch)) / len(texts), 1.0)
-                )
-                status.write(
-                    f"Processing clips: {min(start + len(batch), len(texts))}/{len(texts)}"
-                )
+    fig, ax = plt.subplots(figsize=(12, 3))
+    categories = sorted(timeline["predicted_emotion"].unique())
+    codes = pd.Categorical(
+        timeline["predicted_emotion"], categories=categories
+    ).codes
 
-            X = scaler.transform(np.array(embeddings))
-            predictions = labels.inverse_transform(model.predict(X))
-
-            df["predicted_emotion"] = predictions
-
-            probabilities = model.predict_proba(X)
-            df["confidence"] = probabilities.max(axis=1)
-
-            status.success("Prediction completed!")
-
-            st.subheader("Clip-wise Predictions")
-            st.dataframe(df, use_container_width=True)
-
-            csv = df.to_csv(index=False).encode("utf-8-sig")
-
-            st.download_button(
-                "Download Predictions CSV",
-                data=csv,
-                file_name="podcast_emotion_predictions.csv",
-                mime="text/csv"
-            )
-
-            st.subheader("Emotion Distribution")
-            emotion_counts = df["predicted_emotion"].value_counts()
-            st.bar_chart(emotion_counts)
-
-            st.subheader("Emotion Trends (5-minute intervals)")
-
-            df["time_bin"] = (
-                (df["start_s"] // 300) * 5
-            ).astype(int)
-
-            trend = pd.crosstab(
-                df["time_bin"],
-                df["predicted_emotion"],
-                normalize="index"
-            ) * 100
-
-            st.line_chart(trend)
-
-            st.subheader("Per-Clip Emotion Timeline")
-
-            fig, ax = plt.subplots(figsize=(14, 4))
-            ax.scatter(
-                df["start_s"] / 60,
-                df["predicted_emotion"],
-                alpha=0.7
-            )
-            ax.set_xlabel("Time (minutes)")
-            ax.set_ylabel("Predicted Emotion")
-            ax.set_title("Emotion Timeline")
-            ax.grid(True, alpha=0.3)
-
-            st.pyplot(fig)
+    ax.scatter(timeline["time_minutes"], codes, c=codes)
+    ax.set_yticks(range(len(categories)))
+    ax.set_yticklabels(categories)
+    ax.set_xlabel("Time (minutes)")
+    ax.set_ylabel("Predicted emotion")
+    ax.grid(alpha=0.2)
+    st.pyplot(fig)
